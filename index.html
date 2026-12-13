@@ -6,7 +6,7 @@
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-title" content="Bibliothèque">
 <link rel="apple-touch-icon" href="icone.png">
-<script src="https://unpkg.com/html5-qrcode@2.3.8/html5-qrcode.min.js"></script>
+<script src="https://fastly.jsdelivr.net/npm/barcode-detector@3/dist/iife/ponyfill.min.js"></script>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:wght@600;700&family=EB+Garamond:wght@400;500;600&display=swap">
 <style>
 /* Mise en page : rayonnages de dos de livres, fiches en bas d'écran, cinq onglets */
@@ -25,7 +25,9 @@
 [hidden]{display:none!important}
 body{margin:0;padding-top:env(safe-area-inset-top,0px)}
 img{max-width:100%}
-#reader{width:100%;min-height:220px;background:#000}
+#reader{position:relative;background:#000;flex:none;height:260px;overflow:hidden}
+#reader video{width:100%;height:100%;object-fit:cover;display:block}
+#guide{position:absolute;left:18%;right:18%;top:33%;bottom:33%;border:2px solid #d9b862;border-radius:4px;box-shadow:0 0 0 999px #0006}
 body{background:var(--bg);color:var(--ink);font:18px/1.4 var(--body)}
 .wrap{max-width:640px;margin:0 auto;padding-block:0 170px;padding-left:max(16px,env(safe-area-inset-left,0px));padding-right:max(16px,env(safe-area-inset-right,0px))}
 body::before{content:"";position:fixed;inset:0 0 auto;height:env(safe-area-inset-top,0px);background:var(--bg);z-index:10}
@@ -196,7 +198,7 @@ function render(){
 }
 
 /* Fiches */
-const stopCam=()=>{const c=scanner;scanner=null;if(c)c.stop().then(()=>c.clear()).catch(()=>{})};
+const stopCam=()=>{const c=scanner;scanner=null;if(c)c.stop()};
 const close=()=>{stopCam();$("veil").hidden=true;$("sheet").replaceChildren()};
 function open(title,...kids){
   stopCam();
@@ -292,16 +294,43 @@ function askIsbn(){
   const i=h("input",{id:"i-isbn",inputMode:"numeric",placeholder:"978…",autocomplete:"off"});
   open("Taper un ISBN",h("form",{class:"tools",onsubmit:e=>{e.preventDefault();const c=i.value.replace(/[^\dXx]/g,"");if(c.length!==10&&c.length!==13)return toast("Un ISBN compte 10 ou 13 chiffres.");found(c)}},h("label",{},"ISBN",i),h("button",{class:"primary",type:"submit"},"Chercher")));
 }
-function scan(){
-  const msg=h("p",{class:"note"},"Place le code-barres du dos du livre dans le cadre.");
-  open("Scanner",h("div",{id:"reader"}),msg,h("button",{onclick:askIsbn},"Taper l'ISBN à la place"));
-  if(!window.Html5Qrcode){msg.textContent="Le lecteur de codes-barres n'a pas pu être chargé. Vérifie ta connexion.";return}
-  const c=scanner=new Html5Qrcode("reader",{formatsToSupport:[Html5QrcodeSupportedFormats.EAN_13],verbose:false});
-  let done=false;
-  c.start({facingMode:"environment"},{fps:10,qrbox:(w,ht)=>({width:Math.floor(w*.85),height:Math.floor(ht*.45)})},
-    code=>{if(done||!/^97[89]\d{10}$/.test(code))return;done=true;found(code)},()=>{})
-   .then(()=>{if(scanner!==c)c.stop().then(()=>c.clear()).catch(()=>{})})
-   .catch(()=>{msg.textContent="Caméra inaccessible. Autorise l'appareil photo, ou tape l'ISBN."});
+const isIsbn=c=>/^97[89]\d{10}$/.test(c);
+const newDetector=()=>new BarcodeDetectionAPI.BarcodeDetector({formats:["ean_13"]});
+async function scan(){
+  const video=h("video",{muted:true,autoplay:true,playsInline:true});
+  const msg=h("p",{class:"note"},"Tiens le téléphone à environ 20 cm, code-barres à plat dans le cadre.");
+  const zoom=h("button",{hidden:true});
+  const photo=h("input",{type:"file",accept:"image/*",capture:"environment",onchange:async()=>{
+    if(!photo.files[0])return;msg.textContent="Lecture de la photo…";
+    try{const r=(await newDetector().detect(photo.files[0])).find(x=>isIsbn(x.rawValue));if(r)return found(r.rawValue);msg.textContent="Aucun code-barres lu. Reprends la photo bien nette, ou tape l'ISBN."}
+    catch(e){msg.textContent="La lecture a échoué. Vérifie ta connexion, ou tape l'ISBN."}
+    photo.value=""}});
+  open("Scanner",h("div",{id:"reader"},video,h("div",{id:"guide"})),msg,zoom,
+    h("label",{class:"filebtn alt"},"Prendre le code-barres en photo",photo),
+    h("button",{onclick:askIsbn},"Taper l'ISBN"));
+  if(!window.BarcodeDetectionAPI){msg.textContent="Le lecteur de codes-barres n'a pas pu être chargé. Vérifie ta connexion.";return}
+  let stream=null, stopped=false;
+  const me=scanner={stop(){stopped=true;stream?.getTracks().forEach(t=>t.stop())}};
+  try{
+    stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:"environment",width:{ideal:1920},height:{ideal:1080}}});
+    if(stopped||scanner!==me)return me.stop();
+    video.srcObject=stream;await video.play();
+    const track=stream.getVideoTracks()[0], max=track.getCapabilities?.().zoom?.max||1;
+    if(max>=2){let z=2;const apply=()=>{track.applyConstraints({advanced:[{zoom:z}]}).catch(()=>{});zoom.textContent=z===2?"Dézoomer":"Zoomer ×2"};
+      apply();zoom.hidden=false;zoom.onclick=()=>{z=z===2?1:2;apply()}}
+    const detector=newDetector(), canvas=document.createElement("canvas"), ctx=canvas.getContext("2d");
+    while(!stopped){
+      const w=video.videoWidth, ht=video.videoHeight;
+      if(w){
+        const box=video.getBoundingClientRect(), k=Math.max(box.width/w,box.height/ht);
+        const cw=Math.min(w,box.width*.84/k), ch=Math.min(ht,box.height*.56/k);
+        canvas.width=cw;canvas.height=ch;ctx.drawImage(video,(w-cw)/2,(ht-ch)/2,cw,ch,0,0,cw,ch);
+        const r=(await detector.detect(canvas)).find(x=>isIsbn(x.rawValue));
+        if(r&&!stopped){navigator.vibrate?.(80);return found(r.rawValue)}
+      }
+      await new Promise(ok=>setTimeout(ok,150));
+    }
+  }catch(e){if(!stopped)msg.textContent="Le scan en direct ne fonctionne pas. Prends le code-barres en photo, ou tape l'ISBN."}
 }
 function rayon(text){
   const t=norm(text);
